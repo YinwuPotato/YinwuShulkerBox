@@ -1,0 +1,18 @@
+name: YinwuShulkerBox
+version: 1.0.20
+main: io.yinwu.shulkerbox.YinwuShulkerBox
+api-version: '26.3'
+folia-supported: true
+load: POSTWORLD
+authors: [Yinwu]
+description: 随身潜影盒：手持单个潜影盒右键空气打开事务式虚拟界面，正常关闭才提交；崩溃自动恢复，异常记录可由管理员处理
+commands:
+  shulkerbox:
+    description: 管理随身潜影盒的异常恢复记录
+    usage: /shulkerbox recovery <list|inspect|complete|abort>
+    permission: yinwu.shulkerbox.admin.recovery
+    permission-message: §c你没有权限执行此命令
+permissions:
+  yinwu.shulkerbox.admin.recovery:
+    description: 管理随身潜影盒的异常恢复记录（list / inspect / complete / abort）
+    default: op

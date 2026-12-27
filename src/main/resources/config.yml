@@ -1,0 +1,5 @@
+database: transactions.db
+timezone: Asia/Shanghai
+session:
+  idle-timeout-minutes: 10
+  persistence-retries: 3
