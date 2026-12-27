@@ -92,17 +92,27 @@ final class TransactionStore implements AutoCloseable {
         });
     }
 
+    static String snapshotFingerprint(byte[] bytes) {
+        try {
+            return "full:" + java.util.HexFormat.of().formatHex(
+                    java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
     CompletableFuture<Void> updateOpenSnapshot(String id, byte[] snapshot, String playerName, String worldName,
                                                long now) {
         return run(() -> {
             try (PreparedStatement statement = connection.prepareStatement("UPDATE shulker_transactions SET "
-                    + "original_snapshot = ?, player_name = ?, world_name = ?, updated_at = ? WHERE id = ? AND phase = ?")) {
+                    + "original_snapshot = ?, player_name = ?, world_name = ?, updated_at = ?, expected_fingerprint = ? WHERE id = ? AND phase = ?")) {
                 statement.setBytes(1, snapshot);
                 statement.setString(2, playerName);
                 statement.setString(3, worldName);
                 statement.setLong(4, now);
-                statement.setString(5, id);
-                statement.setString(6, TransactionPhase.OPEN.name());
+                statement.setString(5, snapshotFingerprint(snapshot));
+                statement.setString(6, id);
+                statement.setString(7, TransactionPhase.OPEN.name());
                 if (statement.executeUpdate() != 1) {
                     throw new SQLException("Transaction is no longer OPEN: " + id);
                 }

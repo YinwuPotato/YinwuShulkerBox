@@ -10,6 +10,24 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 final class TransactionStoreTest {
+    @Test
+    void keepsLatestSnapshotAndFingerprintTogether(@TempDir Path directory) throws Exception {
+        byte[] first = {1, 2};
+        byte[] latest = {3, 4, 5};
+        PersistedTransaction open = new PersistedTransaction("R-save", UUID.randomUUID(), "Player", "world", "token",
+                0, TransactionStore.snapshotFingerprint(first), TransactionPhase.OPEN, first, null, 10L, 10L, null);
+        try (TransactionStore store = new TransactionStore(directory.resolve("snapshot.db"))) {
+            store.initialize();
+            store.create(open).join();
+            store.updateOpenSnapshot(open.id(), latest, "Player", "world", 15L).join();
+            store.beginCommit(open.id(), new byte[]{6}, "Player", "world", 20L).join();
+            PersistedTransaction record = store.find(open.id()).join();
+            assertArrayEquals(latest, record.originalSnapshot());
+            assertEquals(TransactionStore.snapshotFingerprint(latest), record.expectedFingerprint());
+            assertArrayEquals(new byte[]{6}, record.targetSnapshot());
+        }
+    }
+
 
     @Test
     void persistsOpenThenCommittingState(@TempDir Path directory) throws Exception {

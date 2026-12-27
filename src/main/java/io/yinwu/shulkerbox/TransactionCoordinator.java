@@ -24,10 +24,10 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 
 final class TransactionCoordinator {
@@ -40,8 +40,10 @@ final class TransactionCoordinator {
     private final ZoneId zoneId;
     private final Duration idleTimeout;
     private final int maxPersistenceRetries;
-    private final Map<UUID, VirtualSession> sessions = new HashMap<>();
-    private final Map<UUID, String> pendingOpenRecords = new HashMap<>();
+    // 不同玩家可在不同 Folia 区域同时操作，每个会话本身仍只在所属玩家的线程上修改。
+    private final Map<UUID, VirtualSession> sessions = new ConcurrentHashMap<>();
+    private final Map<UUID, String> pendingOpenRecords = new ConcurrentHashMap<>();
+    private final Map<UUID, Object> recovering = new ConcurrentHashMap<>();
 
     TransactionCoordinator(JavaPlugin plugin, TransactionStore store, NamespacedKey sessionKey, Messages messages,
                            ZoneId zoneId, Duration idleTimeout, int maxPersistenceRetries) {
@@ -82,7 +84,10 @@ final class TransactionCoordinator {
     }
 
     void open(Player player, EquipmentSlot hand, ItemStack clickedItem) {
-        if (hasSession(player) || pendingOpenRecords.containsKey(player.getUniqueId())) { player.sendMessage(messages.text("already-open")); return; }
+        if (isRecovering(player) || hasSession(player) || pendingOpenRecords.containsKey(player.getUniqueId())) {
+            player.sendMessage(messages.text("already-open"));
+            return;
+        }
         if (clickedItem == null || clickedItem.getAmount() != 1) { player.sendMessage(messages.text("stacked")); return; }
         ItemStack[] contents = ShulkerItemAccess.contents(clickedItem);
         if (contents == null) return;
@@ -97,8 +102,9 @@ final class TransactionCoordinator {
         ShulkerItemAccess.writeToken(marked, sessionKey, token);
         PlayerInventorySnapshot safe = original.withInventoryItem(sourceSlot, marked);
         try {
+            byte[] snapshot = safe.encode();
             PersistedTransaction record = new PersistedTransaction(id, player.getUniqueId(), player.getName(), worldName(player), token,
-                    sourceSlot, safe.inventoryFingerprint(), TransactionPhase.OPEN, safe.encode(), null,
+                    sourceSlot, TransactionStore.snapshotFingerprint(snapshot), TransactionPhase.OPEN, snapshot, null,
                     System.currentTimeMillis(), System.currentTimeMillis(), null);
             pendingOpenRecords.put(player.getUniqueId(), id);
             store.create(record).whenComplete((unused, error) -> schedule(player,
@@ -141,7 +147,7 @@ final class TransactionCoordinator {
 
         // 其余一律交给原版执行：数字键整堆交换、F 键换副手、双击收集、护甲/副手槽的装备与交换 —— 规则细节
         // 全部跟原版（包括护甲只收对应部位这类判断，API 里没有就得自己写），下一 tick 再把真实结果读回模型。
-        if (alreadyCancelled || !vanillaSafe(event, top, bottomSlot, session)) {
+        if (alreadyCancelled || !vanillaSafe(player, event, top, bottomSlot, session)) {
             event.setCancelled(true);
             if (ShulkerItemAccess.isShulker(event.getCursor())) player.sendMessage(messages.text("nested"));
             return;
@@ -154,11 +160,11 @@ final class TransactionCoordinator {
     }
 
     /**
-     * 这次点击交给原版是否安全：唯一危险是碰到"来源潜影盒那一格"（会把盒子挪走/塞进盒子）。
+     * 在原版交换前保护来源槽，并检查即将换进上半区的物品。交换后只重绘上半区无法还原另一端。
      * 其余不交给原版的类型（Q 丢弃、创造复制、窗口外点击）必须拦下 —— 它们和"放弃会话时整包回滚"
      * 叠加会变成复制（物品已丢到地上、快照里却还在）。
      */
-    private boolean vanillaSafe(InventoryClickEvent event, boolean top, int bottomSlot, VirtualSession session) {
+    private boolean vanillaSafe(Player player, InventoryClickEvent event, boolean top, int bottomSlot, VirtualSession session) {
         int source = session.sourceSlot;
         // 菜单槽号 → 玩家背包索引：27..53（主背包）→ 9..35，54..62（快捷栏）→ 0..8。
         // 之前直接拿 bottomSlot 和 source 比，两者不是一个坐标系：盒子在主背包时判断会落在错格。
@@ -166,8 +172,10 @@ final class TransactionCoordinator {
         int hotbar = event.getHotbarButton();
         return switch (event.getClick()) {
             case NUMBER_KEY -> hotbar >= 0 && hotbar < PlayerInventorySnapshot.HOTBAR_SIZE
-                    && hotbar != source && (top || playerSlot != source);
-            case SWAP_OFFHAND -> source != PlayerInventorySnapshot.OFFHAND_SLOT;
+                    && hotbar != source && playerSlot != source
+                    && (!top || !ShulkerItemAccess.isShulker(player.getInventory().getItem(hotbar)));
+            case SWAP_OFFHAND -> source != PlayerInventorySnapshot.OFFHAND_SLOT && playerSlot != source
+                    && (!top || !ShulkerItemAccess.isShulker(player.getInventory().getItemInOffHand()));
             case DOUBLE_CLICK -> !ShulkerItemAccess.isShulker(event.getCursor());
             // Q / Ctrl+Q 丢背包里的东西：只禁止丢“正在用的那个潜影盒”本身，其余交还原版
             case DROP, CONTROL_DROP -> source < 0 || playerSlot != source;
@@ -238,17 +246,18 @@ final class TransactionCoordinator {
             return;
         }
         session.ignoreClose = true;
-        if (session.view != null) player.closeInventory();
+        if (session.view != null && player.getOpenInventory().getTopInventory() == session.view) player.closeInventory();
         PlayerInventorySnapshot safe = session.safeSnapshot;
         safe.apply(player);
         clearToken(player, session.token);
         deleteRecord(session.id);
-        sessions.remove(player.getUniqueId());
+        sessions.remove(player.getUniqueId(), session);
     }
 
     void closeAllForDisable() {
         for (String id : pendingOpenRecords.values()) deleteRecord(id);
         pendingOpenRecords.clear();
+        recovering.clear();
         // 这里**不能**再遍历在线玩家做 abort：onDisable 跑在主线程，而 Player/Inventory 只能在各自区域线程访问
         // （Folia 系属违规）。未关闭的会话保留 OPEN 记录即可 —— 玩家下次进服时 recoverRecord 会恢复打开前状态
         // 并清掉令牌，语义与"关服时内存回滚"一致，且线程安全。
@@ -280,17 +289,49 @@ final class TransactionCoordinator {
         player.sendMessage(messages.text("stale-token"));
     }
 
+    boolean isRecovering(Player player) {
+        return recovering.containsKey(player.getUniqueId());
+    }
+
     void recoverForPlayer(Player player) {
-        store.findForPlayer(player.getUniqueId()).whenComplete((records, error) -> schedule(player, () -> {
-            if (error != null) return;
-            for (PersistedTransaction record : records) recoverRecord(player, record);
-        }));
+        UUID id = player.getUniqueId();
+        Object request = new Object();
+        recovering.put(id, request);
+        Runnable release = () -> recovering.remove(id, request);
+        try {
+            store.findForPlayer(id).whenComplete((records, error) -> {
+                if (error != null) {
+                    release.run();
+                    plugin.getLogger().warning("读取潜影盒事务失败 " + rootMessage(error));
+                    return;
+                }
+                // 玩家退出、调度拒绝或重新登录时只释放当前请求，不能解锁下一次查询。
+                boolean queued = player.getScheduler().execute(plugin, () -> {
+                    if (recovering.get(id) != request) return;
+                    try {
+                        if (!player.isOnline()) return;
+                        for (PersistedTransaction record : records) recoverRecord(player, record, false);
+                    } finally {
+                        release.run();
+                    }
+                }, release, 1L);
+                if (!queued) release.run();
+            }).exceptionally(error -> {
+                release.run();
+                plugin.getLogger().warning("调度潜影盒恢复失败 " + rootMessage(error));
+                return null;
+            });
+        } catch (RuntimeException error) {
+            release.run();
+            throw error;
+        }
     }
 
     private void finishOpen(Player player, PlayerInventorySnapshot original, PlayerInventorySnapshot safe,
                             ItemStack[] contents, PersistedTransaction record, Throwable error) {
-        pendingOpenRecords.remove(player.getUniqueId());
-        if (error != null || hasSession(player) || !fingerprintMatches(player, original)) { deleteRecord(record.id()); return; }
+        // 旧请求可能已中止，不能移除随后发起的请求或重新打开已取消的盒子。
+        if (!pendingOpenRecords.remove(player.getUniqueId(), record.id())) return;
+        if (error != null || hasSession(player) || !PlayerInventorySnapshot.capture(player).sameContents(original)) { deleteRecord(record.id()); return; }
         writePhysicalItem(player, record.sourceSlot(), safe.itemAt(record.sourceSlot()));
         VirtualSession session = new VirtualSession(record.id(), record.token(), record.sourceSlot(),
                 displayName(safe.itemAt(record.sourceSlot())), original, contents, safe);
@@ -526,6 +567,7 @@ final class TransactionCoordinator {
     }
 
     private void updateOpen(Player player, VirtualSession session, int attempt) {
+        if (sessions.get(player.getUniqueId()) != session || session.ignoreClose) return;
         byte[] encoded = session.pendingEncoded;
         session.dirty = false;
         store.updateOpenSnapshot(session.id, encoded, player.getName(), worldName(player), System.currentTimeMillis()).whenComplete((unused, error) -> schedule(player, () -> {
@@ -565,14 +607,21 @@ final class TransactionCoordinator {
     }
 
     private void beginClose(Player player, VirtualSession session, PlayerInventorySnapshot target, int attempt) {
+        if (sessions.get(player.getUniqueId()) != session || session.ignoreClose) return;
         try {
             byte[] encoded = target.encode();
             store.beginCommit(session.id, encoded, player.getName(), worldName(player), System.currentTimeMillis()).whenComplete((unused, error) -> schedule(player, () -> {
+                // 提交期间可能已拾取、传送、死亡或开始了新会话，不能用旧快照覆盖当前背包。
+                if (sessions.get(player.getUniqueId()) != session || session.ignoreClose) return;
                 if (error != null) {
                     if (attempt + 1 < maxPersistenceRetries) { player.getScheduler().runDelayed(plugin, task -> beginClose(player, session, target, attempt + 1), null, 10L); return; }
                     session.saving = false; reopen(player, session); player.sendMessage(messages.text("commit-error")); return;
                 }
-                target.apply(player); deleteRecord(session.id); session.ignoreClose = true; sessions.remove(player.getUniqueId()); player.closeInventory();
+                target.apply(player);
+                deleteRecord(session.id);
+                session.ignoreClose = true;
+                sessions.remove(player.getUniqueId(), session);
+                if (player.getOpenInventory().getTopInventory() == session.view) player.closeInventory();
             }));
         } catch (IOException | IllegalStateException error) { session.saving = false; reopen(player, session); player.sendMessage(messages.text("commit-error")); }
     }
@@ -603,30 +652,68 @@ final class TransactionCoordinator {
     }
     private void scheduleTimeout(Player player, VirtualSession session) { player.getScheduler().runDelayed(plugin, task -> { if (sessions.get(player.getUniqueId()) != session) return; if (!session.saving && System.currentTimeMillis() - session.lastActivityMillis >= idleTimeout.toMillis()) { abortForExternalEffect(player); player.sendMessage(messages.text("timeout")); return; } scheduleTimeout(player, session); }, null, 200L); }
 
-    private void recoverRecord(Player player, PersistedTransaction record) {
+    // 即使旧版本记录的指纹仍指向最初的背包，也只和最近一次已落盘快照逐槽比较。
+    private boolean recoverRecord(Player player, PersistedTransaction record, boolean abort) {
+        if (record.phase() == TransactionPhase.PENDING) {
+            player.sendMessage(messages.text("recovery-pending"));
+            return false;
+        }
         try {
-            if (record.phase() == TransactionPhase.PENDING) { player.sendMessage(messages.text("recovery-pending")); return; }
-            PlayerInventorySnapshot state = PlayerInventorySnapshot.decode(record.phase() == TransactionPhase.OPEN ? record.originalSnapshot() : record.targetSnapshot());
-            if (record.phase() == TransactionPhase.COMMITTING) {
-                if (fingerprintMatches(player, state)) { deleteRecord(record.id()); return; }
-                if (tokenSlots(player, record.token()).size() != 1) { store.markPending(record.id(), "无法唯一定位会话潜影盒", System.currentTimeMillis()); player.sendMessage(messages.text("recovery-pending")); return; }
-                state.apply(player); deleteRecord(record.id()); player.sendMessage(messages.text("recovery-committed")); return;
+            boolean committing = record.phase() == TransactionPhase.COMMITTING;
+            if (!committing && record.phase() != TransactionPhase.OPEN) return false;
+            byte[] bytes = record.originalSnapshot();
+            if (bytes == null || (record.expectedFingerprint().startsWith("full:")
+                    && !record.expectedFingerprint().equals(TransactionStore.snapshotFingerprint(bytes)))) {
+                return deferRecovery(player, record, "已保存的快照与指纹不符");
+            }
+            PlayerInventorySnapshot saved = PlayerInventorySnapshot.decode(bytes);
+            PlayerInventorySnapshot current = PlayerInventorySnapshot.capture(player);
+            PlayerInventorySnapshot target = null;
+            if (committing) {
+                if (record.targetSnapshot() == null) return deferRecovery(player, record, "缺少提交快照");
+                target = PlayerInventorySnapshot.decode(record.targetSnapshot());
+                if (current.sameContents(target)) {
+                    deleteRecord(record.id()); // 已经完成，绝不再发一次物品。
+                    return true;
+                }
             }
             List<Integer> slots = tokenSlots(player, record.token());
-            if (slots.isEmpty()) {
-                // 令牌从未写进物品（例如 OPEN 记录落库成功后玩家立刻掉线，回调被丢弃）：
-                // 这种情况下插件什么都没动过，绝不能 apply 整份快照 —— 那会把玩家这段时间的背包改动全部抹掉。
+            if (!committing && slots.isEmpty()) {
+                // 可能在写入令牌前断线。玩家背包保持原样。
                 deleteRecord(record.id());
-                return;
+                return true;
             }
-            if (slots.size() != 1) { store.markPending(record.id(), "无法唯一定位会话潜影盒", System.currentTimeMillis()); player.sendMessage(messages.text("recovery-pending")); return; }
-            state.apply(player);
-            ItemStack source = PlayerInventorySnapshot.capture(player).itemAt(slots.getFirst()); ShulkerItemAccess.clearToken(source, sessionKey); writePhysicalItem(player, slots.getFirst(), source); deleteRecord(record.id());
-            player.sendMessage(messages.text("recovery-aborted"));
-        } catch (IOException | ClassNotFoundException error) { store.markPending(record.id(), "恢复数据损坏", System.currentTimeMillis()); player.sendMessage(messages.text("recovery-pending")); }
+            if (slots.size() != 1 || slots.getFirst() != record.sourceSlot() || !current.sameContents(saved)) {
+                return deferRecovery(player, record, "来源槽、背包或光标已变化，需人工核对");
+            }
+            if (committing && !abort) {
+                target.apply(player);
+                player.sendMessage(messages.text("recovery-committed"));
+            } else {
+                // 背包已与安全快照一致，仅解除令牌。管理员 abort 不得执行提交。
+                clearToken(player, record.token());
+                player.sendMessage(messages.text("recovery-aborted"));
+            }
+            deleteRecord(record.id());
+            return true;
+        } catch (IOException | ClassNotFoundException | IllegalArgumentException error) {
+            return deferRecovery(player, record, "无法读取恢复数据");
+        }
+    }
+
+    private boolean deferRecovery(Player player, PersistedTransaction record, String reason) {
+        store.markPending(record.id(), reason, System.currentTimeMillis()).whenComplete((unused, error) -> {
+            if (error != null) plugin.getLogger().warning("标记待核对事务失败 " + record.id() + " " + rootMessage(error));
+        });
+        player.sendMessage(messages.text("recovery-pending"));
+        return false;
     }
 
     private void resolveAdminOnPlayer(Player player, PersistedTransaction record, boolean complete, Consumer<String> success, Consumer<String> failure) {
+        if (isRecovering(player) || hasSession(player) || pendingOpenRecords.containsKey(player.getUniqueId())) {
+            failure.accept("玩家正在使用潜影盒，请关闭后重试。");
+            return;
+        }
         if (record.phase() == TransactionPhase.PENDING) {
             if (complete) { failure.accept("PENDING 记录无法 complete（已无法确定目标状态），请用 abort 解除锁定。"); return; }
             clearToken(player, record.token());
@@ -635,8 +722,8 @@ final class TransactionCoordinator {
             return;
         }
         if (complete && record.phase() != TransactionPhase.COMMITTING) { failure.accept("仅 COMMITTING 可 complete。"); return; }
-        recoverRecord(player, record);
-        success.accept("事务已处理: " + record.id());
+        if (recoverRecord(player, record, !complete)) success.accept("事务已处理: " + record.id());
+        else failure.accept("未改写背包，请核对事务: " + record.id());
     }
     /**
      * 清掉会话令牌。不只看预期槽位，而是全背包找同一令牌：潜影盒若被外部挪到别的槽位，
@@ -651,7 +738,7 @@ final class TransactionCoordinator {
         }
     }
     private List<Integer> tokenSlots(Player player, String token) { PlayerInventorySnapshot state = PlayerInventorySnapshot.capture(player); List<Integer> slots = new ArrayList<>(); for (int index = 0; index < PlayerInventorySnapshot.INVENTORY_SIZE; index++) if (token.equals(ShulkerItemAccess.token(state.itemAt(index), sessionKey))) slots.add(index); return slots; }
-    private boolean fingerprintMatches(Player player, PlayerInventorySnapshot expected) { try { return PlayerInventorySnapshot.capture(player).inventoryFingerprint().equals(expected.inventoryFingerprint()); } catch (IOException error) { return false; } }
+
     private void writePhysicalItem(Player player, int slot, ItemStack item) { if (slot < PlayerInventorySnapshot.STORAGE_SIZE) player.getInventory().setItem(slot, item); else if (slot == PlayerInventorySnapshot.OFFHAND_SLOT) player.getInventory().setItemInOffHand(item); else { ItemStack[] armor = player.getInventory().getArmorContents(); armor[slot - PlayerInventorySnapshot.ARMOR_START] = item; player.getInventory().setArmorContents(armor); } }
     private String worldName(Player player) { return player.getWorld().getName(); }
     private String displayName(ItemStack item) { ItemMeta meta = item.getItemMeta(); return meta.hasDisplayName() ? meta.getDisplayName() : "潜影盒"; }

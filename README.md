@@ -1,15 +1,20 @@
 # YinwuShulkerBox · 随身潜影盒
 
-[下载 1.0.20 版](https://github.com/YinwuPotato/YinwuShulkerBox/releases/latest) · [第三方许可](THIRD-PARTY.md)
+[下载 1.0.21 版](https://github.com/YinwuPotato/YinwuShulkerBox/releases/latest) · [第三方许可](THIRD-PARTY.md)
 
 把手上的潜影盒**直接打开**：生存/冒险模式里手持**单个**原版潜影盒**右键空气**，进入事务式虚拟界面；
 **只有正常关闭界面才提交**。死亡、传送、换世界、退出、执行命令、外部背包操作或闲置超时会中断编辑。崩溃后会按事务阶段恢复，无法确认背包状态时转交管理员处理。
 
-- **当前版本**：`1.0.20` · **目标服务端**：Canvas 26.3+（Paper/Folia 系，已在 26.4.1 上使用）· **Java**：21+（编译用 JDK 25 / `--release 21`）
+- **当前版本**：`1.0.21` · **目标服务端**：Canvas 26.4.1（Folia 区域线程）· **构建**：JDK 25 / `--release 21`
 - **上游**：`timename/OpenShulker` → 二次开发版 `mmmOpenShulker 3.0.0`（MIT，见 `THIRD-PARTY.md`）
-- **1.0.20 更新**　使用独立的 SQLite 原生库临时目录，并消除已存在 `messages.yml` 时的重复保存警告。
 
 ---
+
+## 1.0.21 更新
+
+- 修复数字键和 F 键换物时对潜影盒嵌套及来源槽的检查，普通物品仍可正常交换。
+- 打开、关闭和提交的异步回调会核对当前会话与背包。旧回调不会关闭后来打开的窗口，也不会用过期快照覆盖玩家的新物品。
+- 恢复时逐槽核对最近写入数据库的背包与光标。无法确认的记录转为 `PENDING`，等待管理员核对。
 
 ## 功能与安全边界
 
@@ -26,7 +31,7 @@
 ## 安装与升级
 
 1. 使用 Canvas 后端，确认运行环境提供 SQLite JDBC 驱动。请先备份 `plugins/YinwuShulkerBox/` 及其事务数据库。
-2. 停服后移出旧版，将 `yinwu-shulkerbox-1.0.20.jar` 放进生存或冒险后端的 `plugins/`，然后重启。请勿安装到 Velocity 代理或登录服。
+2. 停服后移出旧版，将 `yinwu-shulkerbox-1.0.21.jar` 放进生存或冒险后端的 `plugins/`，然后重启。请勿安装到 Velocity 代理或登录服。
 3. 首次启动生成 `config.yml`、`messages.yml`、`transactions.db`。在生存模式下手持一个潜影盒，右键空气打开，关闭后再次打开确认内容。
 
 > 从 mmmOpenShulker 迁移时，旧数据库和物品标记无法由本插件识别。请先在旧版处理完所有待恢复事务。
@@ -38,13 +43,13 @@
 | `/shulkerbox recovery list [页码]` | 列出未完成事务；ID 可悬停看玩家/UUID/世界/时间/状态/原因，点击只填充检查命令 |
 | `/shulkerbox recovery inspect <ID>` | 查看单条事务详情 |
 | `/shulkerbox recovery complete <ID> confirm` | 仅 `COMMITTING` 可 complete |
-| `/shulkerbox recovery abort <ID> confirm` | 放弃并恢复打开前状态 |
+| `/shulkerbox recovery abort <ID> confirm` | 放弃未完成的提交，按事务状态核对和清除标记 |
 
 | 权限 | 默认 | 说明 |
 |---|---|---|
 | `yinwu.shulkerbox.admin.recovery` | OP | 上述恢复命令 |
 
-`complete` / `abort` 都要求玩家**在线**、会话标记**唯一**、真实背包指纹**未变化**；本插件从不单独发放物品。
+玩家必须在线且没有其他正在处理的潜影盒。`complete` 仅用于 `COMMITTING`。处理 `PENDING` 前请人工核对物品，此时 `abort` 只清除会话标记和事务记录，保留现有物品。
 
 ## 诊断开关
 
@@ -64,14 +69,11 @@ session:
 
 ## 数据与事务模型
 
-- **不变量**：打开前先捕获完整原始状态 → 数据库写入 `OPEN` 成功后才写物品会话标记并显示界面；
-  界面里只操作内存虚拟库存；关闭时构造完整目标背包并清掉标记；`COMMITTING` 落库后才应用目标状态；
-  应用成功再删记录（删除失败可由 `COMMITTING` 幂等重试）。
-- **崩溃恢复**：`OPEN` 崩溃 → 要求标记唯一且真实背包指纹未变，恢复原始快照；否则转管理员 `PENDING`。
-  `COMMITTING` 崩溃 → 背包已等于目标就只清记录；仍是打开后状态且标记唯一就应用目标；否则 `PENDING`。
-  `PENDING` **不自动发放或删除任何物品**，只允许管理员在安全前提下处理。
-- **线程**：Bukkit 的 `Player` / `Inventory` / PDC / GUI **只在玩家所属调度器线程**访问（Folia 系）；
-  SQLite 用 WAL + `synchronous=FULL`，写入走单独串行线程；交互期间零数据库写入与同步 I/O。
+- **打开**时先写入 `OPEN` 记录，再标记来源盒并显示界面。等待数据库回调期间若背包或光标发生变化，本次打开会取消。
+- **编辑**时同步更新背包、光标与虚拟盒，数据库通过独立的串行任务合并写入最新快照。SQLite 使用 WAL 与 `synchronous=FULL`。
+- **正常关闭**时先记录 `COMMITTING` 和目标快照，核对会话及当前背包后再提交。无法确认当前状态时保留事务供恢复。
+- **恢复**时，`OPEN` 若无标记，只清理记录。若标记唯一、来源槽正确且背包和光标匹配最近保存的快照，则解除标记。`COMMITTING` 若已提交，只清理记录，尚未提交时需通过同样的核对才写入目标。
+- **人工核对**用于无法确认的 `PENDING` 记录。管理员可先执行 `/shulkerbox recovery inspect <ID>`。插件不会自动补发或删除物品。
 
 ## 模块边界
 
@@ -88,6 +90,8 @@ session:
 ## 与上游的差异
 
 ### 行为修复（`1.0.1`–`1.0.15`）
+
+下表保留旧版本的处理方式。当前换物限制、快照检查和恢复流程以本页前半部分为准。
 
 上游只处理左/右键，Shift 点击在两侧都不可用或顺序不对；本版按**原版箱子**的语义补齐：
 
@@ -127,7 +131,7 @@ session:
 | 权限 | `mmmopenshulker.admin.recovery` | `yinwu.shulkerbox.admin.recovery` |
 | 数据库 | `transactions-v3.db` | `transactions.db` |
 | PDC 命名空间 | `mmmopenshulker:session_id` | `yinwushulkerbox:session_id` |
-| `api-version` | `1.21.11`（Purpur 目标） | `26.3`（Canvas 目标） |
+| `api-version` | `1.21.11`（Purpur 目标） | `26.3`（API 声明，当前构建目标为 Canvas 26.4.1） |
 | 构建 | Maven（system scope 指向 本地 Purpur 库） | `build-javac.bat`（读 `YINWU_SERVER_ROOT`） |
 
 > 命名空间与数据目录都变了：**旧 mmmOpenShulker 的 `OPEN` 记录不会被本插件读取**。切换前请确认旧库里没有待恢复事务。
@@ -150,9 +154,9 @@ session:
 
 ## 当前限制
 
-- **创造模式复制 / 窗口外点击**：会与"放弃会话时整包回滚"叠加成复制，一律拦下。
+- 禁止创造模式复制和窗口外点击。
 - **拖拽在创造模式**：同样是克隆语义，拦下。
-- **恢复以整份背包快照为准**（上游设计）：崩溃恢复的丢失面比"只还原被事务触碰的槽位"大，属结构性改动，暂不动。
+- 恢复会检查整份背包和光标。其他插件修改无关槽位时也可能需要人工核对。
 - 死代码：`VirtualInventory` / `ShulkerTransaction` / `VirtualPage` / `BukkitStackRules` 等只被测试引用，为保持与上游逐行对照而保留。
 
 ## 1.0.16（2026-10-19，Canvas 26.3-979，生存模式实测）
@@ -194,14 +198,14 @@ session:
 
 ## 从源码构建
 
-使用 JDK 25，在项目根目录打开 Windows 命令提示符。示例中 `D:\Minecraft\Van` 是已启动过的 Canvas 服务端目录，需包含 `libraries` 和 `versions`。请将路径替换为自己的目录。
+使用 JDK 25，在项目根目录打开 Windows 命令提示符。示例中 `%USERPROFILE%\Minecraft\Van` 是已启动过的 Canvas 服务端目录，需包含 `libraries` 和 `versions`。请将路径替换为自己的目录。
 
 ```bat
-set "YINWU_SERVER_ROOT=D:\Minecraft"
+set "YINWU_SERVER_ROOT=%USERPROFILE%\Minecraft"
 build-javac.bat
 ```
 
-构建脚本读取 Canvas API、服务端 JAR 和依赖库，使用 `javac --release 21` 编译，生成 `yinwu-shulkerbox-1.0.20.jar`。请使用与目标服务端匹配的依赖版本。
+构建脚本读取 Canvas API、服务端 JAR 和依赖库，使用 `javac --release 21` 编译，生成 `yinwu-shulkerbox-1.0.21.jar`。请使用与目标服务端匹配的依赖版本。
 
 ## 许可证
 

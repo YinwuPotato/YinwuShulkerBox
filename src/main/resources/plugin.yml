@@ -1,5 +1,5 @@
 name: YinwuShulkerBox
-version: 1.0.20
+version: 1.0.21
 main: io.yinwu.shulkerbox.YinwuShulkerBox
 api-version: '26.3'
 folia-supported: true

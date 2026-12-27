@@ -4,9 +4,7 @@ import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.util.Objects;
 import java.util.Arrays;
 
 final class PlayerInventorySnapshot {
@@ -50,18 +48,8 @@ final class PlayerInventorySnapshot {
         return ItemStackCodec.encode(allItems);
     }
 
-    String inventoryFingerprint() throws IOException {
-        byte[] encoded = ItemStackCodec.encode(inventoryItems);
-        try {
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(encoded);
-            StringBuilder text = new StringBuilder(digest.length * 2);
-            for (byte value : digest) {
-                text.append(String.format("%02x", value));
-            }
-            return text.toString();
-        } catch (NoSuchAlgorithmException exception) {
-            throw new IllegalStateException("SHA-256 is required by the Java runtime", exception);
-        }
+    boolean sameContents(PlayerInventorySnapshot other) {
+        return Arrays.equals(inventoryItems, other.inventoryItems) && Objects.equals(cursor, other.cursor);
     }
 
     PlayerInventorySnapshot withInventoryItem(int index, ItemStack item) {

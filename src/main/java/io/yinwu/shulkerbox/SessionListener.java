@@ -45,6 +45,10 @@ final class SessionListener implements Listener {
         if (item == null) {
             return;
         }
+        if (ShulkerItemAccess.isShulker(item) && coordinator.isRecovering(event.getPlayer())) {
+            event.setCancelled(true);
+            return;
+        }
         if (coordinator.hasAnySessionToken(item)) {
             // 走到这里玩家一定没有活跃会话（上面已判），所以物品上的令牌是孤儿：清掉并提示，
             // 否则那个潜影盒会被永久锁死（右键永远被静默取消）。
